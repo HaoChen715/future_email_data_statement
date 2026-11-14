@@ -98,12 +98,12 @@ class CheckAccountFile:
         return self._filter_done_accounts(account_info)
 
     def _filter_done_accounts(self, account_info: pd.DataFrame) -> pd.DataFrame:
-        """Force_redownload=False 时，匹配阶段跳过已经成功处理过的账号。
+        """Force_redownload=False 时，匹配阶段跳过已经成功匹配过文件的账号。
 
-        只以本次输入日期（self.running_day）为准查询处理日志，不使用文件名里
-        出现的历史日期，避免旧交易日的成功记录把当前日期账号误跳过：
-        - `对账单文件 / Success`：该日期的文件已成功匹配；
-        - `对账单数据 / Success`：该日期的数据已成功入库。
+        只以本次输入日期（self.running_day）为准，且只看 `对账单文件 / Success`：
+        - 文件日志成功：该日期的文件已匹配，重跑无需再扫描/迁移；
+        - 不看 `对账单数据`：数据是否已入库由入库步骤单独判断，避免
+          “数据成功但文件日志缺失/失败”的账号被匹配阶段误跳过。
         """
         if self.force:
             self.logger.info(
@@ -114,22 +114,20 @@ class CheckAccountFile:
         done_accounts = set()
         success_reasons = {}
         file_failed = {}
-        for log_type in ("对账单文件", "对账单数据"):
-            try:
-                found = self.api.query_insert_success_account_list(
-                    self.running_day, log_type=log_type
-                )
-            except Exception as e:
-                self.logger.warning(
-                    f"查询交易日 {self.running_day} log_type={log_type} "
-                    f"成功账号失败: {e}"
-                )
-                continue
-            done_accounts |= found
-            for account_id in found:
-                success_reasons.setdefault(account_id, []).append(
-                    f"{log_type}=Success({self.running_day})"
-                )
+        try:
+            found = self.api.query_insert_success_account_list(
+                self.running_day, log_type="对账单文件"
+            )
+        except Exception as e:
+            self.logger.warning(
+                f"查询交易日 {self.running_day} 对账单文件成功账号失败: {e}"
+            )
+            found = set()
+        done_accounts |= found
+        for account_id in found:
+            success_reasons.setdefault(account_id, []).append(
+                f"对账单文件=Success({self.running_day})"
+            )
 
         # 额外查询“对账单文件”的 Failed，便于定位 Success/Failed 并存的情况
         try:

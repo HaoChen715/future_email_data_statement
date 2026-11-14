@@ -29,7 +29,12 @@ class CheckAccountFile:
     （前20行）匹配；匹配成功后迁移到 resource/{broker}/{交易日}/ 并备份到历史目录。
     """
 
-    def __init__(self, running_day: str, statement_type: str = "Trade"):
+    def __init__(
+        self,
+        running_day: str,
+        statement_type: str = "Trade",
+        force: bool = None,
+    ):
         global_func = GlobalFunc(statement_type=statement_type)
         self.current_dir = global_func.get_parent_path()
         # 文件迁移目录：资源目录（取自 info.ini [FilePath]/[TestFilePath]）
@@ -41,6 +46,12 @@ class CheckAccountFile:
         self.file_extensions = global_func.get_file_extensions()
         # 券商白名单: 仅白名单内券商视为已注册券商(用于账号过滤) 空集合表示不限制
         self.broker_whitelist = global_func.get_broker_whitelist()
+        # False 时匹配阶段跳过当日已成功入库账号；True 时全量重新匹配
+        if force is None:
+            force = global_func.config.getboolean(
+                "RunParams", "Force_redownload", fallback=False
+            )
+        self.force = bool(force)
         logger_init = LoggerInit()
         self.logger = logger_init.logger_init(
             log_path=f"{self.current_dir}/logs/{self.running_day}.log",
@@ -82,9 +93,61 @@ class CheckAccountFile:
         ).reset_index(drop=True)
         if account_info.empty:
             self.logger.warning("未查询到当日有效的期货账号配置")
-        else:
-            self.logger.info(f"查询到 {len(account_info)} 个有效期货账号配置")
-        return account_info
+            return account_info
+        self.logger.info(f"查询到 {len(account_info)} 个有效期货账号配置")
+        return self._filter_done_accounts(account_info)
+
+    def _filter_done_accounts(self, account_info: pd.DataFrame) -> pd.DataFrame:
+        """Force_redownload=False 时，匹配阶段跳过已经成功处理过的账号。
+
+        以处理日志为准：
+        - `log_type=对账单文件`：文件已成功匹配（重跑无需再扫描/迁移）；
+        - `log_type=对账单数据`：数据已成功入库。
+        交易日取运行日以及源文件名中出现的 8 位日期，避免“文件报文日 != 运行日”时漏过滤。
+        """
+        if self.force:
+            self.logger.info(
+                "Force_redownload=True, 不跳过已成功账号, 本次全量匹配"
+            )
+            return account_info
+
+        source_dir = os.path.join(self.final_file_dir, self.running_day)
+        candidate_days = {self.running_day}
+        if os.path.isdir(source_dir):
+            for file_name in os.listdir(source_dir):
+                match = re.search(r"(20\d{6})", file_name)
+                if match:
+                    candidate_days.add(match.group(1))
+
+        done_accounts = set()
+        for log_type in ("对账单文件", "对账单数据"):
+            for day in sorted(candidate_days):
+                try:
+                    done_accounts |= self.api.query_insert_success_account_list(
+                        day, log_type=log_type
+                    )
+                except Exception as e:
+                    self.logger.warning(
+                        f"查询交易日 {day} log_type={log_type} 成功账号失败: {e}"
+                    )
+        if not done_accounts:
+            self.logger.info(
+                "无已成功匹配/入库账号, 本次全量匹配"
+            )
+            return account_info
+
+        mask = account_info["future_account_id"].astype(str).isin(done_accounts)
+        skipped = account_info[mask]
+        if not skipped.empty:
+            detail = ", ".join(
+                f"{row['future_account_id']}({row['broker_id']})"
+                for _, row in skipped.iterrows()
+            )
+            self.logger.info(
+                f"Force_redownload=False, 匹配阶段跳过已成功账号 "
+                f"{len(skipped)} 个: {detail}"
+            )
+        return account_info[~mask].reset_index(drop=True)
 
     @staticmethod
     def _broker_of(account: dict) -> str:
@@ -356,6 +419,11 @@ class CheckAccountFile:
             )
         )
         account_ids = set(account_broker_dict.keys())
+        if not account_ids:
+            self.logger.info(
+                "无可匹配账号(均已成功入库或被白名单/销户过滤), 跳过文件扫描"
+            )
+            return
 
         source_dir = os.path.join(self.final_file_dir, self.running_day)
         filenames_list = self.load_file_names(source_dir=source_dir)

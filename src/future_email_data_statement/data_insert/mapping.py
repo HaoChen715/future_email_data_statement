@@ -12,9 +12,10 @@
 
 import pandas as pd
 
-# 账号 broker_id -> 清洗/入库模板名（国君、国泰海通、国海、海通共用模板）
+# 账号 broker_id -> 清洗/入库模板名（国君、国君期权、国泰海通、国海、海通共用模板）
 TEMPLATE_MAP = {
     "国君": "guojun",
+    "国君期权": "guojun",
     "国泰海通": "guojun",
     "国海": "guojun",
     "海通": "guojun",

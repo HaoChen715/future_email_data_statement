@@ -187,10 +187,11 @@ def main() -> None:
     if "check_account" in steps:
         try:
             check_file = CheckAccountFile(
-                running_day=email_download_day, statement_type=place
+                running_day=email_download_day,
+                statement_type=place,
+                force=force,
             )
-            # 指定券商时，包装账号查询结果，仅保留该券商账号参与匹配迁移，
-            # 无需修改 CheckAccountFile 构造签名（兼容已编译的 src 模块）
+            # 指定券商时，包装账号查询结果，仅保留该券商账号参与匹配迁移
             if broker:
                 _select_account_info = check_file.select_account_info
 

@@ -38,7 +38,7 @@
    - **解压**：压缩包解压、直接文件拷贝到 `unzip_final_root/{交易日}/`，异常压缩包移入 `unzip_question_root/`；
    - **账号匹配**：调用 Open API `queryAccountList` 获取当日有效账号；只扫描 `File_extensions` 允许的文件格式；先将文件名按正则拆分为连续数字组合，账号完全等于其中某个数字组即判定为该账号文件，未命中再按文件内容（前 20 行）匹配；命中后迁移到 `resource_root/{broker}/{交易日}/`，并立即写一条 `对账单文件` 成功匹配日志（配置了 `log_path` 时）；
    - **数据清洗**：按券商加载对应清洗类，将 `resource_root/{broker}/{交易日}/` 下的对账单逐文件读取、清洗为多个内置 DataFrame，供后续映射为 API 请求体；
-   - **清洗入库**：内部先执行清洗，再按「券商模板 + 对账单类型 + 板块」映射为 14 张业务表的请求数组；逐文件调用 Open API `settlementFileInsert`（顶层 `tradingday + accountId`，服务端单事务先删后插并写处理日志）。按**报文真实交易日**调用 `queryInsertSuccessAccountList` 获取已成功账号，默认跳过；需要**删除重新入库**时用 `--force`（或 `[RunParams] Force_redownload=True`）忽略成功日志全部重跑。`国君` / `国泰海通` / `国海` / `海通` 共用同一清洗模板，`broker` 列写实际券商名。
+   - **清洗入库**：内部先执行清洗，再按「券商模板 + 对账单类型 + 板块」映射为 14 张业务表的请求数组；逐文件调用 Open API `settlementFileInsert`（顶层 `tradingday + accountId`，服务端单事务先删后插并写处理日志）。按**报文真实交易日**调用 `queryInsertSuccessAccountList` 获取已成功账号，默认跳过；需要**删除重新入库**时用 `--force`（或 `[RunParams] Force_redownload=True`）忽略成功日志全部重跑。`国君` / `国君期权` / `国泰海通` / `国海` / `海通` 共用同一清洗模板，`broker` 列写实际券商名。
 
 ## 目录结构
 
@@ -87,7 +87,7 @@ src/future_email_data_statement/
 
 - `[RunParams]`：运行时参数
   - `Place`：运行环境，`Trade`=生产 / `Test`=测试（处理日期与执行步骤由命令行参数控制）
-  - `Force_redownload`：`True` 时入库忽略已成功账号，全部重新解析入库
+  - `Force_redownload`：`False`（默认）时**匹配阶段即跳过当日已成功入库账号**，入库阶段也跳过；`True` 时忽略成功日志，账号匹配与入库全部重跑
   - `File_extensions`：只扫描/匹配的文件扩展名（逗号分隔，不区分大小写，默认 `.txt,.xlsx,.xls`），其余格式直接跳过以节省时间
 - `[BrokerFilter]`：券商白名单（仅列表中券商视为「已注册券商」）
   - `brokers`：逗号分隔的券商名，如 `国君,国泰海通`；留空表示不限制（全部券商）
@@ -179,7 +179,7 @@ pdm run python pyinstall.py
 
 ## 数据清洗（阶段④）
 
-- 当前支持券商：**国君 / 国泰海通 / 国海 / 海通**（国泰君安期货 交易结算单 txt，GBK 编码邮件附件；四者共用同一清洗模板，入库 `broker` 写实际券商名）。
+- 当前支持券商：**国君 / 国君期权 / 国泰海通 / 国海 / 海通**（国泰君安期货 交易结算单 txt，GBK 编码邮件附件；五者共用同一清洗模板，入库 `broker` 写实际券商名）。
 - 对账单类型判断（common/statement_type.py）：**文件内容特征优先**（盯市标题 MTM /
   资金状况互斥字段），**文件名资金账号前缀兜底**（95=证券现货 / 99=期权 / 其余=期货），
   清洗后 `基本资料.statement_type` 细分为 盯市 / 期权 / 证券现货，**入库时 盯市 归一为 期货**

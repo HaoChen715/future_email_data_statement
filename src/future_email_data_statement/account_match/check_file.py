@@ -100,10 +100,10 @@ class CheckAccountFile:
     def _filter_done_accounts(self, account_info: pd.DataFrame) -> pd.DataFrame:
         """Force_redownload=False 时，匹配阶段跳过已经成功处理过的账号。
 
-        以处理日志为准：
-        - `log_type=对账单文件`：文件已成功匹配（重跑无需再扫描/迁移）；
-        - `log_type=对账单数据`：数据已成功入库。
-        交易日取运行日以及源文件名中出现的 8 位日期，避免“文件报文日 != 运行日”时漏过滤。
+        只以本次输入日期（self.running_day）为准查询处理日志，不使用文件名里
+        出现的历史日期，避免旧交易日的成功记录把当前日期账号误跳过：
+        - `对账单文件 / Success`：该日期的文件已成功匹配；
+        - `对账单数据 / Success`：该日期的数据已成功入库。
         """
         if self.force:
             self.logger.info(
@@ -111,25 +111,39 @@ class CheckAccountFile:
             )
             return account_info
 
-        source_dir = os.path.join(self.final_file_dir, self.running_day)
-        candidate_days = {self.running_day}
-        if os.path.isdir(source_dir):
-            for file_name in os.listdir(source_dir):
-                match = re.search(r"(20\d{6})", file_name)
-                if match:
-                    candidate_days.add(match.group(1))
-
         done_accounts = set()
+        success_reasons = {}
+        file_failed = {}
         for log_type in ("对账单文件", "对账单数据"):
-            for day in sorted(candidate_days):
-                try:
-                    done_accounts |= self.api.query_insert_success_account_list(
-                        day, log_type=log_type
-                    )
-                except Exception as e:
-                    self.logger.warning(
-                        f"查询交易日 {day} log_type={log_type} 成功账号失败: {e}"
-                    )
+            try:
+                found = self.api.query_insert_success_account_list(
+                    self.running_day, log_type=log_type
+                )
+            except Exception as e:
+                self.logger.warning(
+                    f"查询交易日 {self.running_day} log_type={log_type} "
+                    f"成功账号失败: {e}"
+                )
+                continue
+            done_accounts |= found
+            for account_id in found:
+                success_reasons.setdefault(account_id, []).append(
+                    f"{log_type}=Success({self.running_day})"
+                )
+
+        # 额外查询“对账单文件”的 Failed，便于定位 Success/Failed 并存的情况
+        try:
+            failed = self.api.query_insert_success_account_list(
+                self.running_day, log_type="对账单文件", log_status="Failed"
+            )
+        except Exception as e:
+            self.logger.warning(
+                f"查询交易日 {self.running_day} 对账单文件失败账号失败: {e}"
+            )
+            failed = set()
+        for account_id in failed:
+            file_failed.setdefault(account_id, []).append(self.running_day)
+
         if not done_accounts:
             self.logger.info(
                 "无已成功匹配/入库账号, 本次全量匹配"
@@ -139,14 +153,24 @@ class CheckAccountFile:
         mask = account_info["future_account_id"].astype(str).isin(done_accounts)
         skipped = account_info[mask]
         if not skipped.empty:
-            detail = ", ".join(
-                f"{row['future_account_id']}({row['broker_id']})"
-                for _, row in skipped.iterrows()
-            )
             self.logger.info(
-                f"Force_redownload=False, 匹配阶段跳过已成功账号 "
-                f"{len(skipped)} 个: {detail}"
+                f"Force_redownload=False, 匹配阶段跳过账号 "
+                f"{len(skipped)} 个:"
             )
+            for _, row in skipped.iterrows():
+                account_id = str(row["future_account_id"])
+                broker_id = row["broker_id"]
+                reason_text = ", ".join(
+                    success_reasons.get(account_id, [])
+                ) or "无成功日志记录"
+                if account_id in file_failed:
+                    reason_text += (
+                        f"; 对账单文件=Failed("
+                        f"{','.join(file_failed[account_id])})"
+                    )
+                self.logger.info(
+                    f"    - {account_id}({broker_id}): {reason_text}"
+                )
         return account_info[~mask].reset_index(drop=True)
 
     @staticmethod
@@ -244,27 +268,30 @@ class CheckAccountFile:
             files = []
         return files
 
-    def _guess_trading_day(self, file_path: str, file_name: str) -> str:
-        """推断报文真实交易日：文件名日期 -> txt 内容日期 -> 运行日兜底。"""
-        match = re.search(r"(20\d{6})", file_name)
-        if match:
-            return match.group(1)
-        if file_name.lower().endswith(".txt"):
-            try:
-                with open(
-                    file_path, "r", encoding="gb18030", errors="ignore"
-                ) as file:
-                    head = file.read(8192)
-                match = re.search(r"日期\s*Date[：:]\s*(\d{8})", head)
-                if match:
-                    return match.group(1)
-            except OSError:
-                pass
-        self.logger.warning(
-            f"文件 {file_name} 未能从文件名/内容解析交易日, "
-            f"匹配日志使用运行日 {self.running_day}"
-        )
-        return self.running_day
+    def _file_matches_trading_day(self, file_path: str, file_name: str) -> bool:
+        """文件名或文件内容中包含本次输入日期，才视为该日期的交易文件。"""
+        if self.running_day in file_name:
+            return True
+        lower_name = file_name.lower()
+        try:
+            if lower_name.endswith(".txt"):
+                with open(file_path, "rb") as file:
+                    return self.running_day.encode() in file.read()
+            if lower_name.endswith(".xlsx"):
+                workbook = load_workbook(file_path, read_only=True)
+                for sheet in workbook.sheetnames:
+                    df = pd.read_excel(file_path, sheet_name=sheet, nrows=20)
+                    text = "\n".join(str(cell) for cell in df.to_numpy().ravel())
+                    if self.running_day in text:
+                        return True
+                return False
+            if lower_name.endswith(".xls"):
+                df = pd.read_excel(file_path, header=None, nrows=20)
+                text = "\n".join(str(cell) for cell in df.to_numpy().ravel())
+                return self.running_day in text
+        except Exception as e:
+            self.logger.warning(f"检查文件 {file_name} 交易日失败: {e}")
+        return False
 
     def _log_file_match(
         self, account_id: str, file_name: str, file_path: str, broker_id: str
@@ -272,9 +299,8 @@ class CheckAccountFile:
         """匹配到文件时立即写入 log_type=对账单文件 的成功日志。"""
         if not self.api.log_path:
             return
-        tradingday = self._guess_trading_day(file_path, file_name)
         self.api.write_processing_log(
-            tradingday=tradingday,
+            tradingday=self.running_day,
             account_id=account_id,
             log_type="对账单文件",
             log_status="Success",
@@ -427,6 +453,19 @@ class CheckAccountFile:
 
         source_dir = os.path.join(self.final_file_dir, self.running_day)
         filenames_list = self.load_file_names(source_dir=source_dir)
+        # 只处理文件名或内容中包含本次输入日期的报文
+        valid_files = []
+        for file_name in filenames_list:
+            file_path = os.path.join(source_dir, file_name)
+            if not os.path.isfile(file_path):
+                continue
+            if not self._file_matches_trading_day(file_path, file_name):
+                self.logger.info(
+                    f"[文件扫描] 跳过非 {self.running_day} 交易日文件: {file_name}"
+                )
+                continue
+            valid_files.append(file_name)
+        filenames_list = valid_files
         self.logger.info(
             f"[文件扫描] 开始匹配：待扫描文件 {len(filenames_list)} 个，"
             f"待匹配账号 {len(account_ids)} 个"

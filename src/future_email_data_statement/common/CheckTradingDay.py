@@ -28,8 +28,10 @@ class CheckTradingDay:
             str: 前一个交易日，"yyyymmdd" 格式。
         """
         try:
+            # 回溯窗口需覆盖最长休市（春节/国庆通常连续 9~11 个自然日）。
+            # 原 10 天窗口在春节后会取不到任何交易日，导致误报“日历数据不足”。
             valid_days = self.market.valid_days(
-                start_date=pd.Timestamp(date) - pd.Timedelta(days=10),
+                start_date=pd.Timestamp(date) - pd.Timedelta(days=30),
                 end_date=pd.Timestamp(date) - pd.Timedelta(days=1),
             )
             previous_trading_day = (
@@ -37,7 +39,8 @@ class CheckTradingDay:
             )
             if previous_trading_day is None:
                 self.logger.error(
-                    f"无法获取 {date} 的前一个交易日（日历数据不足）"
+                    f"无法获取 {date} 的前一个交易日"
+                    f"（已回溯 30 天仍无交易日，请检查日历数据）"
                 )
                 sys.exit(1)
             return previous_trading_day.strftime("%Y%m%d")

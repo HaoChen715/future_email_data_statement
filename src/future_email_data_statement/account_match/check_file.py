@@ -12,6 +12,7 @@ from src.future_email_data_statement.common.logger_init import LoggerInit
 from src.future_email_data_statement.data_insert.api_client import (
     BillFutureApiClient,
 )
+from src.future_email_data_statement.data_insert.mapping import TEMPLATE_MAP
 
 
 # 忽略指定的 UserWarning
@@ -71,6 +72,8 @@ class CheckAccountFile:
                 （字段名由接口 camelCase 统一映射为库表下划线命名）。
         """
         accounts = self.api.query_account_list(self.running_day)
+        # 保留接口返回的全部账号，用于巡检“无模板券商但能匹配到文件”的情况
+        self.all_accounts = accounts
         accounts = self._filter_accounts(accounts)
         field_map = {
             "futureAccountId": "future_account_id",
@@ -443,7 +446,15 @@ class CheckAccountFile:
             )
         )
         account_ids = set(account_broker_dict.keys())
-        if not account_ids:
+        # 巡检账号：brokerId 不在已支持模板列表（TEMPLATE_MAP）中的全部账号
+        supported_brokers = set(TEMPLATE_MAP.keys())
+        unsupported_map = {
+            str(account.get("futureAccountId")): str(account.get("brokerId")).strip()
+            for account in getattr(self, "all_accounts", [])
+            if str(account.get("brokerId")).strip() not in supported_brokers
+        }
+        unsupported_ids = set(unsupported_map)
+        if not account_ids and not unsupported_ids:
             self.logger.info(
                 "无可匹配账号(均已成功入库或被白名单/销户过滤), 跳过文件扫描"
             )
@@ -466,8 +477,11 @@ class CheckAccountFile:
         filenames_list = valid_files
         self.logger.info(
             f"[文件扫描] 开始匹配：待扫描文件 {len(filenames_list)} 个，"
-            f"待匹配账号 {len(account_ids)} 个"
+            f"待匹配账号 {len(account_ids)} 个，"
+            f"未支持模板券商巡检账号 {len(unsupported_ids)} 个"
         )
+        unsupported_matches = []
+        unsupported_pairs = set()
 
         # 以「文件」为外层循环：每个文件只读取一次内容，批量校验所有账号，
         # 避免原来「每个账号都把全部文件重新读取一遍」的重复 I/O。
@@ -497,14 +511,42 @@ class CheckAccountFile:
                     account_id, file_name, file_path, broker_id
                 )
 
+            # 巡检：未支持模板券商的账号，文件名命中记录
+            for account_id in unsupported_ids & digit_groups:
+                key = (account_id, file_name)
+                if key not in unsupported_pairs:
+                    unsupported_pairs.add(key)
+                    unsupported_matches.append(
+                        (
+                            account_id,
+                            unsupported_map[account_id],
+                            file_name,
+                            "文件名",
+                        )
+                    )
+
             # 第二步：文件内容搜索资金账号（前20行，每文件仅读取一次）
             remaining_accounts = account_ids - matched_accounts
-            if not remaining_accounts:
+            content_candidates = remaining_accounts | unsupported_ids
+            if not content_candidates:
                 continue
             content_matched = await self.find_accounts_in_file(
-                file_path, file_name, remaining_accounts
+                file_path, file_name, content_candidates
             )
-            for account_id in content_matched:
+            # 巡检：未支持模板券商的账号，内容命中记录
+            for account_id in content_matched & unsupported_ids:
+                key = (account_id, file_name)
+                if key not in unsupported_pairs:
+                    unsupported_pairs.add(key)
+                    unsupported_matches.append(
+                        (
+                            account_id,
+                            unsupported_map[account_id],
+                            file_name,
+                            "内容",
+                        )
+                    )
+            for account_id in content_matched & remaining_accounts:
                 matched_accounts.add(account_id)
                 broker_id = account_broker_dict[account_id]
                 self.logger.info(
@@ -536,6 +578,53 @@ class CheckAccountFile:
             f"[文件扫描] 匹配结束：命中 {len(matched_accounts)}/{len(account_ids)} 个账号，"
             f"未命中 {len(unmatched_accounts)} 个"
         )
+        self._write_unsupported_report(
+            unsupported_ids, unsupported_map, unsupported_matches
+        )
+
+    def _write_unsupported_report(
+        self,
+        unsupported_ids: set,
+        unsupported_map: dict,
+        matches: list,
+    ) -> None:
+        """输出“券商不在支持模板中但能匹配到文件”的巡检结果（文件 + 日志末尾）。"""
+        if not unsupported_ids and not matches:
+            return
+        report_path = os.path.join(
+            self.current_dir,
+            "logs",
+            f"unsupported_broker_match_{self.running_day}.txt",
+        )
+        os.makedirs(os.path.dirname(report_path), exist_ok=True)
+        with open(report_path, "w", encoding="utf-8") as file:
+            file.write(f"交易日: {self.running_day}\n")
+            file.write(f"未支持模板券商账号数: {len(unsupported_ids)}\n")
+            file.write("未支持模板券商账号:\n")
+            for account_id, broker_id in sorted(unsupported_map.items()):
+                file.write(f"{account_id}\t{broker_id}\n")
+            file.write("\n匹配到文件的记录:\n")
+            file.write("账号\t券商\t文件\t匹配方式\n")
+            for account_id, broker_id, file_name, match_type in matches:
+                file.write(
+                    f"{account_id}\t{broker_id}\t{file_name}\t{match_type}\n"
+                )
+
+        if matches:
+            self.logger.warning(
+                f"[不支持模板券商巡检] 发现 {len(matches)} 条“券商不在支持列表"
+                f"但能匹配到文件”的记录，报告文件: {report_path}"
+            )
+            for account_id, broker_id, file_name, match_type in matches:
+                self.logger.warning(
+                    f"[不支持模板券商巡检] 账号 {account_id} "
+                    f"券商 {broker_id} 文件 {file_name} 命中方式 {match_type}"
+                )
+        else:
+            self.logger.info(
+                f"[不支持模板券商巡检] 未发现可匹配文件 "
+                f"(巡检账号 {len(unsupported_ids)} 个)，报告文件: {report_path}"
+            )
 
     async def main(self):
         account_info = self.select_account_info()

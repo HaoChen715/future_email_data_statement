@@ -1,11 +1,9 @@
-import asyncio
 import os
 import re
 import shutil
 import warnings
 
 import pandas as pd
-from openpyxl import load_workbook
 
 from src.future_email_data_statement.config.globalfunc import GlobalFunc
 from src.future_email_data_statement.common.logger_init import LoggerInit
@@ -269,23 +267,37 @@ class CheckAccountFile:
             files = []
         return files
 
+    @staticmethod
+    def _read_txt_head(file_path: str, max_lines: int = 20) -> bytes:
+        """只读取文本文件前 max_lines 行（账号/日期等关键信息都在文件头）。"""
+        lines = []
+        with open(file_path, "rb") as file:
+            for _ in range(max_lines):
+                line = file.readline()
+                if not line:
+                    break
+                lines.append(line)
+        return b"".join(lines)
+
     def _file_matches_trading_day(self, file_path: str, file_name: str) -> bool:
-        """文件名或文件内容中包含本次输入日期，才视为该日期的交易文件。"""
+        """文件名或文件内容（前20行）中包含本次输入日期，才视为该日期的交易文件。"""
         if self.running_day in file_name:
             return True
         lower_name = file_name.lower()
         try:
             if lower_name.endswith(".txt"):
-                with open(file_path, "rb") as file:
-                    return self.running_day.encode() in file.read()
+                head = self._read_txt_head(file_path)
+                return self.running_day.encode() in head
             if lower_name.endswith(".xlsx"):
-                workbook = load_workbook(file_path, read_only=True)
-                for sheet in workbook.sheetnames:
-                    df = pd.read_excel(file_path, sheet_name=sheet, nrows=20)
-                    text = "\n".join(str(cell) for cell in df.to_numpy().ravel())
-                    if self.running_day in text:
-                        return True
-                return False
+                sheets = pd.read_excel(
+                    file_path, sheet_name=None, nrows=20
+                )
+                text = "\n".join(
+                    str(cell)
+                    for df in sheets.values()
+                    for cell in df.to_numpy().ravel()
+                )
+                return self.running_day in text
             if lower_name.endswith(".xls"):
                 df = pd.read_excel(file_path, header=None, nrows=20)
                 text = "\n".join(str(cell) for cell in df.to_numpy().ravel())
@@ -345,15 +357,13 @@ class CheckAccountFile:
             return set()
 
         def match_text(text: str) -> set:
-            # 账号必须作为独立的数字串出现，避免被更长的账号"包含"而误命中。
-            # 例如期权账号 9980009876 内含期货账号 80009876，纯子串匹配会把
-            # 期权报文误判给期货账号，导致期货账号被标记已匹配、实际却没有入库。
+            # 账号必须是独立数字串：一次性提取全部数字串做集合比对，
+            # 既避免长账号包含短账号误命中，也避免对每个账号重复正则扫描。
+            digit_runs = set(re.findall(r"\d+", text))
             return {
                 account_id
                 for account_id in candidates
-                if re.search(
-                    rf"(?<!\d){re.escape(account_id)}(?!\d)", text
-                )
+                if account_id in digit_runs
             }
 
         def dataframe_to_text(df: pd.DataFrame) -> str:
@@ -363,36 +373,28 @@ class CheckAccountFile:
             return "\n".join(str(cell) for cell in df.to_numpy().ravel())
 
         async def search_in_txt():
-            # 资金账号为 ASCII 数字，utf-8/gbk/gb18030/big5 等编码对 ASCII 字节的
-            # 表示完全一致；直接按字节匹配，避免因文件编码不统一而解码报错。
-            # 同样要求账号前后不是数字，避免长账号包含短账号造成误命中。
-            with open(file_path, "rb") as file:
-                content = file.read()
-            found = set()
-            for account_id in candidates:
-                pattern = re.compile(
-                    rb"(?<!\d)"
-                    + re.escape(account_id.encode("ascii", errors="ignore"))
-                    + rb"(?!\d)"
-                )
-                if pattern.search(content):
-                    found.add(account_id)
-            return found
+            # 只读前 20 行；账号/日期都在文件头。
+            # 资金账号为 ASCII 数字，多编码对 ASCII 字节表示一致，直接按字节提取数字串。
+            content = self._read_txt_head(file_path)
+            digit_runs = set(re.findall(rb"\d+", content))
+            return {
+                account_id
+                for account_id in candidates
+                if account_id.encode("ascii", errors="ignore") in digit_runs
+            }
 
         async def search_in_xlsx():
-            workbook = load_workbook(file_path, read_only=True)
-
-            async def search_in_sheet(sheet):
-                # 只读取前 20 行
-                df = pd.read_excel(file_path, sheet_name=sheet, nrows=20)
-                return match_text(dataframe_to_text(df))
-
-            tasks = [search_in_sheet(sheet) for sheet in workbook.sheetnames]
-            results = await asyncio.gather(*tasks)
-            found = set()
-            for result in results:
-                found |= result
-            return found
+            try:
+                sheets = pd.read_excel(
+                    file_path, sheet_name=None, nrows=20
+                )
+            except Exception as e:
+                self.logger.warning(f"读取 Excel 失败 {file_name}: {e}")
+                return set()
+            text = "\n".join(
+                dataframe_to_text(df) for df in sheets.values()
+            )
+            return match_text(text)
 
         async def search_in_xls():
             df = pd.read_excel(file_path, header=None, nrows=20)
@@ -481,13 +483,20 @@ class CheckAccountFile:
             f"未支持模板券商巡检账号 {len(unsupported_ids)} 个"
         )
         unsupported_matches = []
-        unsupported_pairs = set()
+        matched_unsupported = set()
 
         # 以「文件」为外层循环：每个文件只读取一次内容，批量校验所有账号，
         # 避免原来「每个账号都把全部文件重新读取一遍」的重复 I/O。
         # 每个账号仍只取文件列表顺序中首个命中的文件，保持原有匹配语义。
         matched_accounts = set()
         for file_name in filenames_list:
+            if not (account_ids - matched_accounts) and not (
+                unsupported_ids - matched_unsupported
+            ):
+                self.logger.info(
+                    "[文件扫描] 所有待匹配账号已命中，提前结束后续文件扫描"
+                )
+                break
             if "港股" in file_name or "双融" in file_name:
                 continue
             file_path = os.path.join(source_dir, file_name)
@@ -511,41 +520,40 @@ class CheckAccountFile:
                     account_id, file_name, file_path, broker_id
                 )
 
-            # 巡检：未支持模板券商的账号，文件名命中记录
-            for account_id in unsupported_ids & digit_groups:
-                key = (account_id, file_name)
-                if key not in unsupported_pairs:
-                    unsupported_pairs.add(key)
-                    unsupported_matches.append(
-                        (
-                            account_id,
-                            unsupported_map[account_id],
-                            file_name,
-                            "文件名",
-                        )
+            # 巡检：未支持模板券商的账号，文件名命中记录（每个账号只记一次）
+            for account_id in (
+                unsupported_ids - matched_unsupported
+            ) & digit_groups:
+                matched_unsupported.add(account_id)
+                unsupported_matches.append(
+                    (
+                        account_id,
+                        unsupported_map[account_id],
+                        file_name,
+                        "文件名",
                     )
+                )
 
             # 第二步：文件内容搜索资金账号（前20行，每文件仅读取一次）
             remaining_accounts = account_ids - matched_accounts
-            content_candidates = remaining_accounts | unsupported_ids
+            unsupported_remaining = unsupported_ids - matched_unsupported
+            content_candidates = remaining_accounts | unsupported_remaining
             if not content_candidates:
                 continue
             content_matched = await self.find_accounts_in_file(
                 file_path, file_name, content_candidates
             )
             # 巡检：未支持模板券商的账号，内容命中记录
-            for account_id in content_matched & unsupported_ids:
-                key = (account_id, file_name)
-                if key not in unsupported_pairs:
-                    unsupported_pairs.add(key)
-                    unsupported_matches.append(
-                        (
-                            account_id,
-                            unsupported_map[account_id],
-                            file_name,
-                            "内容",
-                        )
+            for account_id in content_matched & unsupported_remaining:
+                matched_unsupported.add(account_id)
+                unsupported_matches.append(
+                    (
+                        account_id,
+                        unsupported_map[account_id],
+                        file_name,
+                        "内容",
                     )
+                )
             for account_id in content_matched & remaining_accounts:
                 matched_accounts.add(account_id)
                 broker_id = account_broker_dict[account_id]
